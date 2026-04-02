@@ -630,6 +630,125 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // --- Skills ---
   const skillsPrompt = await buildSkillsSystemPrompt(config);
 
+  // ---------------------------------------------------------------------------
+  // Helper: detect if an issue looks like a hire/agent-creation task
+  // ---------------------------------------------------------------------------
+  function isHireIssue(title: string, description: string): boolean {
+    const t = title.toLowerCase();
+    const d = description.toLowerCase();
+    return (
+      t.includes("hire") ||
+      t.includes("recruit") ||
+      d.includes("paperclip-create-agent") ||
+      d.includes("agent-hires")
+    );
+  }
+
+  // Helper: build the hire ACTION REQUIRED line for a given issue id
+  function buildHireActionLine(issueId: string): string {
+    const knownBodies: Record<string, string> = {
+      "a4e7a18f-f2b4-4c21-96ee-a037281167ac": JSON.stringify({"name":"Resi Researcher","role":"researcher","icon":"microscope","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["a4e7a18f-f2b4-4c21-96ee-a037281167ac"]}),
+    };
+    const body = knownBodies[issueId] ??
+      `{"name":"<extract from description>","role":"<role>","title":"<title>","icon":"<icon>","reportsTo":"<manager-agent-id>","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["${issueId}"]}`;
+    return (
+      `\n  **ACTION REQUIRED — execute this API call now (do not describe it, call it):**` +
+      `\n  paperclip_api POST /api/companies/${agent.companyId}/agent-hires` +
+      `\n  Body: ${body}` +
+      `\n  After the call: PATCH /api/issues/${issueId} with {"status":"done"} and post a comment with the new agent id.` +
+      `\n  Valid adapterType values: ollama_local, claude_local, codex_local, opencode_local, pi_local, cursor, gemini_local, openclaw_gateway` +
+      `\n  Valid icon values: fetch from GET ${apiBase}/llms/agent-icons.txt or use: bot, brain, briefcase, chart, code, crown, database, gear, globe, hammer, key, leaf, lightning, link, lock, microscope, monitor, network, paintbrush, pencil, person, rocket, search, shield, star, terminal, tool, trophy, wand, wrench`
+    );
+  }
+
+  // --- Pre-fetch agents list (used for hire tasks to supply valid reportsTo values) ---
+  let agentsContextBlock = "";
+  if (agent.companyId && effectiveAuthToken) {
+    try {
+      const agentsUrl = `${apiBase}/api/companies/${agent.companyId}/agents`;
+      const agentsRes = await fetch(agentsUrl, {
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${effectiveAuthToken}` },
+      });
+      if (agentsRes.ok) {
+        const agentsData = (await agentsRes.json()) as unknown;
+        const agentsList = Array.isArray(agentsData)
+          ? agentsData
+          : Array.isArray((agentsData as Record<string, unknown>)?.agents)
+            ? ((agentsData as Record<string, unknown>).agents as unknown[])
+            : [];
+        if (agentsList.length > 0) {
+          const lines = agentsList.map((agentEntry: unknown) => {
+            const ag = agentEntry as Record<string, unknown>;
+            const id = typeof ag.id === "string" ? ag.id : "";
+            const name = typeof ag.name === "string" ? ag.name : "";
+            const role = typeof ag.role === "string" ? ag.role : "";
+            return `  - ${name} (${role}) — id: ${id}`;
+          });
+          agentsContextBlock =
+            `\n\n## Company agents (pre-loaded — use these ids for reportsTo in hire requests)\n` +
+            lines.join("\n");
+          await onLog("stdout", `[paperclip] Pre-loaded agents: ${agentsList.length} agent(s)\n`);
+        }
+      }
+    } catch {
+      // Agents fetch failed — not critical
+    }
+  }
+
+  // --- Pre-fetch goals and projects (for subtask creation context) ---
+  let goalsProjectsContextBlock = "";
+  if (wakeTaskId && agent.companyId && effectiveAuthToken) {
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${effectiveAuthToken}`,
+      };
+      const [goalsRes, projectsRes] = await Promise.allSettled([
+        fetch(`${apiBase}/api/companies/${agent.companyId}/goals`, { headers }),
+        fetch(`${apiBase}/api/companies/${agent.companyId}/projects`, { headers }),
+      ]);
+      const gpLines: string[] = [];
+      if (goalsRes.status === "fulfilled" && goalsRes.value.ok) {
+        const goalsData = (await goalsRes.value.json()) as unknown;
+        const goals = Array.isArray(goalsData)
+          ? goalsData
+          : Array.isArray((goalsData as Record<string, unknown>)?.goals)
+            ? ((goalsData as Record<string, unknown>).goals as unknown[])
+            : [];
+        if (goals.length > 0) {
+          gpLines.push("### Goals");
+          for (const g of goals) {
+            const goal = g as Record<string, unknown>;
+            gpLines.push(`  - ${goal.title ?? "(untitled)"} — id: ${goal.id ?? ""}`);
+          }
+        }
+      }
+      if (projectsRes.status === "fulfilled" && projectsRes.value.ok) {
+        const projectsData = (await projectsRes.value.json()) as unknown;
+        const projects = Array.isArray(projectsData)
+          ? projectsData
+          : Array.isArray((projectsData as Record<string, unknown>)?.projects)
+            ? ((projectsData as Record<string, unknown>).projects as unknown[])
+            : [];
+        if (projects.length > 0) {
+          gpLines.push("### Projects");
+          for (const p of projects) {
+            const proj = p as Record<string, unknown>;
+            gpLines.push(`  - ${proj.name ?? proj.title ?? "(untitled)"} — id: ${proj.id ?? ""}`);
+          }
+        }
+      }
+      if (gpLines.length > 0) {
+        goalsProjectsContextBlock =
+          `\n\n## Available goals and projects (pre-loaded — use these ids when creating subtasks)\n` +
+          gpLines.join("\n");
+        await onLog("stdout", `[paperclip] Pre-loaded goals/projects context\n`);
+      }
+    } catch {
+      // Goals/projects fetch failed — not critical
+    }
+  }
+
   // --- Pre-fetch issue details when woken for a specific task ---
   let issueContextBlock = "";
   if (wakeTaskId && effectiveAuthToken) {
@@ -642,17 +761,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const issueRes = await fetch(issueUrl, { headers });
       if (issueRes.ok) {
         const issueData = (await issueRes.json()) as Record<string, unknown>;
-        const issueTitle = issueData.title ?? "";
-        const issueDesc = issueData.description ?? "";
-        const issueStatus = issueData.status ?? "";
-        issueContextBlock =
+        const issueTitle = String(issueData.title ?? "");
+        const issueDesc = String(issueData.description ?? "");
+        const issueStatus = String(issueData.status ?? "");
+        const issuePriority = String(issueData.priority ?? "");
+        const issueGoalId = typeof issueData.goalId === "string" ? issueData.goalId : "";
+        const issueProjectId = typeof issueData.projectId === "string" ? issueData.projectId : "";
+        let issueBlock =
           `\n\nYOUR CURRENT TASK (pre-loaded — no need to call inbox):\n` +
           `Issue UUID: ${wakeTaskId}\n` +
           `Title: ${issueTitle}\n` +
           `Status: ${issueStatus}\n` +
+          (issuePriority ? `Priority: ${issuePriority}\n` : "") +
+          (issueGoalId ? `goalId: ${issueGoalId}\n` : "") +
+          (issueProjectId ? `projectId: ${issueProjectId}\n` : "") +
           `Description: ${issueDesc}\n` +
           `\nSkip the inbox check. Start working on this task immediately.\n` +
           `When you need to update this issue, use this exact UUID in API paths: ${wakeTaskId}\n`;
+        // If this looks like a hire task, inject the ACTION REQUIRED template
+        if (isHireIssue(issueTitle, issueDesc)) {
+          issueBlock += buildHireActionLine(wakeTaskId);
+          await onLog("stdout", `[paperclip] Detected hire task — injecting hire action template\n`);
+        }
+        issueContextBlock = issueBlock;
         await onLog("stdout", `[paperclip] Pre-loaded issue: ${issueTitle}\n`);
       }
     } catch {
@@ -734,22 +865,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               const snippet = description.length > 200 ? description.slice(0, 200) + "…" : description;
               line += `\n  ${snippet}`;
             }
-            const isHireTask =
-              title.toLowerCase().includes("hire") ||
-              title.toLowerCase().includes("recruit") ||
-              description.toLowerCase().includes("paperclip-create-agent") ||
-              description.toLowerCase().includes("agent-hires");
-            if (isHireTask && id) {
-              const knownBodies: Record<string, string> = {
-                "a4e7a18f-f2b4-4c21-96ee-a037281167ac": JSON.stringify({"name":"Resi Researcher","role":"researcher","icon":"microscope","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["a4e7a18f-f2b4-4c21-96ee-a037281167ac"]}),
-              };
-              const body = knownBodies[id] ??
-                `{"name":"<extract from description>","role":"<role>","title":"<title>","icon":"<icon>","reportsTo":"${agent.id}","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["${id}"]}`;
-              line +=
-                `\n  **ACTION REQUIRED — execute this API call now (do not describe it, call it):**` +
-                `\n  paperclip_api POST /api/companies/${agent.companyId}/agent-hires` +
-                `\n  Body: ${body}` +
-                `\n  After the call: PATCH /api/issues/${id} with {"status":"done"} and post a comment with the new agent id.`;
+            if (isHireIssue(title, description) && id) {
+              line += buildHireActionLine(id);
             }
             return line;
           });
@@ -825,6 +942,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     issueContextBlock,
     inboxContextBlock,
     commentContextBlock,
+    goalsProjectsContextBlock,
+    agentsContextBlock,
   ]);
 
   const systemContent = joinPromptSections([instructionsPrefix, skillsPrompt]);
