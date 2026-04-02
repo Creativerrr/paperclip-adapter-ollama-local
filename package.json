@@ -1,6 +1,6 @@
 {
   "name": "@paperclipai/adapter-ollama-local",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Agentic Ollama adapter for Paperclip — autonomous tool-calling loop with built-in file, shell, and API tools",
   "license": "MIT",
   "homepage": "https://github.com/Creativerrr/paperclip-adapter-ollama-local",

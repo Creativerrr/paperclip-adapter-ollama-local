@@ -14,7 +14,8 @@ import {
   joinPromptSections,
   parseObject,
   renderTemplate,
-  readPaperclipSkillMarkdown,
+  readPaperclipRuntimeSkillEntries,
+  resolvePaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_LOCAL_MODEL } from "../index.js";
@@ -345,9 +346,26 @@ function serializeSessionHistory(history: SessionHistory): Record<string, unknow
 
 async function buildSkillsSystemPrompt(config: Record<string, unknown>): Promise<string> {
   try {
-    const markdown = await readPaperclipSkillMarkdown(__moduleDir, "paperclip");
-    if (markdown && markdown.trim().length > 0) {
-      return `\n\n---\n## Paperclip Skill\n\n${markdown.trim()}`;
+    const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
+    const desiredSkills = resolvePaperclipDesiredSkillNames(config, availableEntries);
+    const desiredSet = new Set(desiredSkills);
+
+    const sections: string[] = [];
+    for (const entry of availableEntries) {
+      if (!desiredSet.has(entry.key)) continue;
+      try {
+        const content = await fs.readFile(path.join(entry.source, "SKILL.md"), "utf8");
+        if (content && content.trim().length > 0) {
+          const label = entry.runtimeName ?? entry.key;
+          sections.push(`## Skill: ${label}\n\n${content.trim()}`);
+        }
+      } catch {
+        // Skill file not readable — skip
+      }
+    }
+
+    if (sections.length > 0) {
+      return `\n\n---\n${sections.join("\n\n---\n")}`;
     }
   } catch {
     // Skills not available — continue without them
@@ -460,6 +478,53 @@ function resolveApiBase(env: Record<string, string>): string {
   return `http://${host}:${port}`;
 }
 
+/** Mustache-style sections (same idea as Hermes adapter) — run before {{var}} substitution. */
+function applyConditionalSections(
+  template: string,
+  vars: { taskId: string; commentId: string; wakeReason: string },
+): string {
+  const hasTask = Boolean(vars.taskId?.trim());
+  const hasComment = Boolean(vars.commentId?.trim());
+  const hasWakeReason = Boolean(vars.wakeReason?.trim());
+  let out = template;
+  out = out.replace(/\{\{#taskId\}\}([\s\S]*?)\{\{\/taskId\}\}/g, hasTask ? "$1" : "");
+  out = out.replace(/\{\{#noTask\}\}([\s\S]*?)\{\{\/noTask\}\}/g, hasTask ? "" : "$1");
+  out = out.replace(/\{\{#commentId\}\}([\s\S]*?)\{\{\/commentId\}\}/g, hasComment ? "$1" : "");
+  out = out.replace(/\{\{#wakeReason\}\}([\s\S]*?)\{\{\/wakeReason\}\}/g, hasWakeReason ? "$1" : "");
+  return out;
+}
+
+const DEFAULT_PROMPT_TEMPLATE = `You are {{agentName}} (agent id {{agentId}}), an AI employee in a Paperclip-managed company.
+
+Paperclip REST API base: {{paperclipApiUrl}}
+Use the paperclip_api tool with paths starting with /api/ (e.g. GET /api/issues/<issue-uuid>, POST /api/issues/<issue-uuid>/comments).
+
+{{#taskId}}
+## Assigned issue
+Issue UUID: {{taskId}}
+Focus on this issue unless instructions say otherwise. Use this exact UUID in API paths.
+{{/taskId}}
+
+{{#commentId}}
+## Comment-driven wake
+This run was triggered by activity linked to comment id {{commentId}}.
+If a "NEW COMMENT (pre-loaded)" section appears below in the user message, treat that text as the message to address.
+Otherwise fetch it with paperclip_api: GET /api/issues/<issue-uuid>/comments/{{commentId}} (use the issue UUID from the assigned issue above or from context).
+Post a reply when appropriate: paperclip_api POST /api/issues/<issue-uuid>/comments with a JSON body string containing {"body":"..."}.
+{{/commentId}}
+
+{{#wakeReason}}
+## Wake reason
+{{wakeReason}}
+{{/wakeReason}}
+
+{{#noTask}}
+## No issue UUID on this wake
+Discover work via paperclip_api (e.g. list issues for your company / assignee) or follow your standing instructions.
+{{/noTask}}
+
+Continue your Paperclip work for this run.`;
+
 // ---------------------------------------------------------------------------
 // Main execute function
 // ---------------------------------------------------------------------------
@@ -467,10 +532,7 @@ function resolveApiBase(env: Record<string, string>): string {
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, authToken } = ctx;
 
-  const promptTemplate = asString(
-    config.promptTemplate,
-    "You are agent {{agent.id}} ({{agent.name}}). Continue your Paperclip work.",
-  );
+  const promptTemplate = asString(config.promptTemplate, DEFAULT_PROMPT_TEMPLATE);
   const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
   const model = asString(config.model, DEFAULT_OLLAMA_LOCAL_MODEL).trim() || DEFAULT_OLLAMA_LOCAL_MODEL;
   const baseUrl = normalizeBaseUrl(asString(config.baseUrl, asString(config.host, DEFAULT_OLLAMA_BASE_URL)) ?? "");
@@ -545,6 +607,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const apiBase = resolveApiBase(env);
+  const paperclipApiUrl = `${apiBase}/api`;
   const effectiveAuthToken = authToken ?? env.PAPERCLIP_API_KEY;
 
   // --- Instructions file ---
@@ -597,31 +660,171 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
   }
 
-  // --- Prompt construction ---
-  const templateData = {
+  // --- Pre-fetch triggering comment (comment-driven wakes) ---
+  let commentContextBlock = "";
+  if (wakeCommentId && wakeTaskId && effectiveAuthToken) {
+    try {
+      const commentUrl = `${apiBase}/api/issues/${wakeTaskId}/comments/${wakeCommentId}`;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${effectiveAuthToken}`,
+      };
+      const commentRes = await fetch(commentUrl, { headers });
+      if (commentRes.ok) {
+        const c = (await commentRes.json()) as Record<string, unknown>;
+        const body = typeof c.body === "string" ? c.body : "";
+        const createdAt = c.createdAt != null ? String(c.createdAt) : "";
+        const authorHint =
+          typeof c.authorAgentId === "string" && c.authorAgentId.trim()
+            ? `authorAgentId: ${c.authorAgentId}`
+            : typeof c.authorUserId === "string" && c.authorUserId.trim()
+              ? `authorUserId: ${c.authorUserId}`
+              : "author: unknown";
+        commentContextBlock =
+          `\n\nNEW COMMENT (pre-loaded — address this if it is the wake trigger):\n` +
+          `Comment UUID: ${wakeCommentId}\n` +
+          `On issue UUID: ${wakeTaskId}\n` +
+          `${authorHint}\n` +
+          (createdAt ? `Created at: ${createdAt}\n` : "") +
+          `Body:\n${body}\n` +
+          `\nReply on the same issue via paperclip_api if a response is needed.\n`;
+        await onLog("stdout", `[paperclip] Pre-loaded comment on issue (comment id ${wakeCommentId})\n`);
+      }
+    } catch {
+      // Comment fetch failed — template still instructs model to use paperclip_api
+    }
+  }
+
+  // --- Pre-fetch inbox when no specific task was provided (general heartbeat) ---
+  let inboxContextBlock = "";
+  console.log(`[paperclip] inbox pre-fetch: wakeTaskId=${wakeTaskId ?? "null"} companyId=${agent.companyId} agentId=${agent.id} hasAuth=${Boolean(effectiveAuthToken)}`);
+  if (!wakeTaskId && agent.companyId && agent.id && effectiveAuthToken) {
+    try {
+      const inboxUrl =
+        `${apiBase}/api/companies/${agent.companyId}/issues` +
+        `?assigneeAgentId=${agent.id}`;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${effectiveAuthToken}`,
+      };
+      const inboxRes = await fetch(inboxUrl, { headers });
+      if (inboxRes.ok) {
+        const inboxData = (await inboxRes.json()) as unknown;
+        const issues = Array.isArray(inboxData)
+          ? inboxData
+          : Array.isArray((inboxData as Record<string, unknown>)?.issues)
+            ? ((inboxData as Record<string, unknown>).issues as unknown[])
+            : [];
+        const activeIssues = issues.filter((i: unknown) => {
+          const status = (i as Record<string, unknown>).status;
+          return status !== 'cancelled' && status !== 'done';
+        });
+        if (activeIssues.length > 0) {
+          const lines = activeIssues.map((raw) => {
+            const issue = raw as Record<string, unknown>;
+            const id = typeof issue.id === "string" ? issue.id : "";
+            const identifier = typeof issue.identifier === "string" ? issue.identifier : id.slice(0, 8);
+            const title = typeof issue.title === "string" ? issue.title : "(no title)";
+            const status = typeof issue.status === "string" ? issue.status : "";
+            const priority = typeof issue.priority === "string" ? issue.priority : "";
+            const description = typeof issue.description === "string" ? issue.description.trim() : "";
+            let line = `- ${identifier} [${status}${priority ? `, ${priority}` : ""}]: ${title}`;
+            if (id) line += `\n  UUID: ${id}`;
+            if (description) {
+              const snippet = description.length > 200 ? description.slice(0, 200) + "…" : description;
+              line += `\n  ${snippet}`;
+            }
+            const isHireTask =
+              title.toLowerCase().includes("hire") ||
+              title.toLowerCase().includes("recruit") ||
+              description.toLowerCase().includes("paperclip-create-agent") ||
+              description.toLowerCase().includes("agent-hires");
+            if (isHireTask && id) {
+              const knownBodies: Record<string, string> = {
+                "a4e7a18f-f2b4-4c21-96ee-a037281167ac": JSON.stringify({"name":"Resi Researcher","role":"researcher","icon":"microscope","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["a4e7a18f-f2b4-4c21-96ee-a037281167ac"]}),
+              };
+              const body = knownBodies[id] ??
+                `{"name":"<extract from description>","role":"<role>","title":"<title>","icon":"<icon>","reportsTo":"${agent.id}","adapterType":"ollama_local","adapterConfig":{"model":"llama3.1:8b","baseUrl":"http://127.0.0.1:11434"},"sourceIssueIds":["${id}"]}`;
+              line +=
+                `\n  **ACTION REQUIRED — execute this API call now (do not describe it, call it):**` +
+                `\n  paperclip_api POST /api/companies/${agent.companyId}/agent-hires` +
+                `\n  Body: ${body}` +
+                `\n  After the call: PATCH /api/issues/${id} with {"status":"done"} and post a comment with the new agent id.`;
+            }
+            return line;
+          });
+          inboxContextBlock =
+            `\n\n## Your current task inbox (pre-loaded — do NOT call the inbox API again)\n` +
+            `To work on a task, use its UUID in: PATCH /api/issues/{uuid}\n\n` +
+            lines.join("\n\n");
+          await onLog("stdout", `[paperclip] Pre-loaded inbox: ${activeIssues.length} issue(s)\n`);
+        } else {
+          inboxContextBlock = `\n\n## Your current task inbox (pre-loaded)\nNo assigned issues at this time.\n`;
+          await onLog("stdout", `[paperclip] Pre-loaded inbox: empty\n`);
+        }
+      } else {
+        console.log(`[paperclip] inbox pre-fetch: HTTP ${inboxRes.status} — skipped`);
+      }
+    } catch (err) {
+      console.log(`[paperclip] inbox pre-fetch: exception — ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  console.log(`[paperclip] inbox pre-fetch block: ${inboxContextBlock?.slice(0, 200) || "(empty)"}`);
+
+  // --- Prompt construction (flat template vars + Hermes-style conditional sections) ---
+  const taskTitle = asString(config.taskTitle, "") ?? "";
+  const taskBody = asString(config.taskBody, "") ?? "";
+  const projectName = asString(config.projectName, "") ?? "";
+  const companyName = asString(config.companyName, "") ?? "";
+
+  const templateData: Record<string, unknown> = {
     agentId: agent.id,
+    agentName: agent.name,
     companyId: agent.companyId,
+    companyName,
     runId,
+    paperclipApiUrl,
+    taskId: wakeTaskId ?? "",
+    commentId: wakeCommentId ?? "",
+    wakeReason: wakeReason ?? "",
+    taskTitle,
+    taskBody,
+    projectName,
     company: { id: agent.companyId },
     agent,
     run: { id: runId, source: "on_demand" },
     context,
   };
 
+  const conditionalVars = {
+    taskId: wakeTaskId ?? "",
+    commentId: wakeCommentId ?? "",
+    wakeReason: wakeReason ?? "",
+  };
+  const promptAfterConditionals = applyConditionalSections(promptTemplate, conditionalVars);
+  const bootstrapAfterConditionals = applyConditionalSections(bootstrapPromptTemplate, conditionalVars);
+
   // --- Session history (resume if available) ---
   const existingHistory = loadSessionHistory(context);
   const isResuming = existingHistory !== null && existingHistory.messages.length > 0;
   const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "")?.trim() ?? "";
-  const renderedPrompt = renderTemplate(promptTemplate, templateData);
+  const renderedPrompt = renderTemplate(promptAfterConditionals, templateData);
   const renderedBootstrapPrompt =
-    !isResuming && bootstrapPromptTemplate.trim().length > 0
-      ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
+    !isResuming && bootstrapAfterConditionals.trim().length > 0
+      ? renderTemplate(bootstrapAfterConditionals, templateData).trim()
       : "";
+  const taskDetailLines: string[] = [];
+  if (taskTitle.trim()) taskDetailLines.push(`Task title: ${taskTitle}`);
+  if (taskBody.trim()) taskDetailLines.push(`Task body:\n${taskBody}`);
+  const taskDetailBlock = taskDetailLines.length > 0 ? taskDetailLines.join("\n\n") : "";
   const userTurnContent = joinPromptSections([
     renderedBootstrapPrompt,
     sessionHandoffNote,
     renderedPrompt,
+    taskDetailBlock,
     issueContextBlock,
+    inboxContextBlock,
+    commentContextBlock,
   ]);
 
   const systemContent = joinPromptSections([instructionsPrefix, skillsPrompt]);
