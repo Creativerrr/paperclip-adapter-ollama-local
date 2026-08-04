@@ -3,48 +3,28 @@
   "version": "0.4.1",
   "description": "Agentic Ollama adapter for Paperclip — autonomous tool-calling loop with built-in file, shell, and API tools",
   "license": "MIT",
-  "homepage": "https://github.com/Creativerrr/paperclip-adapter-ollama-local",
-  "bugs": {
-    "url": "https://github.com/Creativerrr/paperclip-adapter-ollama-local/issues"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Creativerrr/paperclip-adapter-ollama-local"
-  },
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./server": "./src/server/index.ts",
-    "./ui": "./src/ui/index.ts",
-    "./cli": "./src/cli/index.ts"
-  },
-  "publishConfig": {
-    "access": "public",
-    "exports": {
-      ".": {
-        "types": "./dist/index.d.ts",
-        "import": "./dist/index.js"
-      },
-      "./server": {
-        "types": "./dist/server/index.d.ts",
-        "import": "./dist/server/index.js"
-      },
-      "./ui": {
-        "types": "./dist/ui/index.d.ts",
-        "import": "./dist/ui/index.js"
-      },
-      "./cli": {
-        "types": "./dist/cli/index.d.ts",
-        "import": "./dist/cli/index.js"
-      }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     },
-    "main": "./dist/index.js",
-    "types": "./dist/index.d.ts"
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui/index.d.ts",
+      "import": "./dist/ui/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js"
+    }
   },
-  "files": [
-    "dist",
-    "src"
-  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "src"],
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
@@ -54,18 +34,9 @@
     "@paperclipai/adapter-utils": ">=0.1.0"
   },
   "devDependencies": {
-    "@paperclipai/adapter-utils": "workspace:*",
+    "@paperclipai/adapter-utils": "latest",
     "@types/node": "^24.6.0",
     "typescript": "^5.7.3"
   },
-  "keywords": [
-    "paperclip",
-    "paperclipai",
-    "adapter",
-    "ollama",
-    "llm",
-    "agent",
-    "tool-calling",
-    "autonomous"
-  ]
+  "keywords": ["paperclip", "paperclipai", "adapter", "ollama", "llm", "agent"]
 }

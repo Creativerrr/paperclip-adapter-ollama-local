@@ -27,7 +27,8 @@ How it works:
 
 Core fields:
 - **model** (string, required): Ollama model tag. For tool use: \`llama3.1:8b\`, \`qwen2.5:7b\`, \`mistral-nemo\`. Lightweight: \`qwen3.5:0.8b\` (limited tool reliability)
-- **baseUrl** (string, optional): Ollama API root, default \`http://127.0.0.1:11434\`
+- **baseUrl** (string, optional): Ollama API root, default \`http://127.0.0.1:11434\`. For LiteLLM use \`http://127.0.0.1:8000\`. For llama-server use \`http://127.0.0.1:8080\`.
+- **apiKey** (string, optional): API Key or Master Key for proxies like LiteLLM.
 - **instructionsFilePath** (string, optional): absolute path to agent AGENTS.md / SOUL.md, injected as system message
 - **promptTemplate** (string, optional): Jinja-style template for the user turn
 - **bootstrapPromptTemplate** (string, optional): extra prompt prepended on the first (non-resumed) run only
@@ -45,3 +46,20 @@ Notes:
 - **billingType** is \`fixed\` with **zero** cloud cost.
 - List installed models: \`GET {baseUrl}/api/tags\` or \`ollama list\`
 `;
+
+export function createServerAdapter() {
+  return {
+    type,
+    label,
+    models,
+    agentConfigurationDoc,
+    async execute(context: any) {
+      const { execute } = await import("./server/execute.js");
+      return execute(context);
+    },
+    async testEnvironment(config: any) {
+      const { testEnvironment } = await import("./server/test.js");
+      return testEnvironment(config);
+    },
+  };
+}
