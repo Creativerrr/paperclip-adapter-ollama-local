@@ -23,71 +23,6 @@ import { DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_LOCAL_MODEL } from "../index.js
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const execFileAsync = promisify(execFile);
 
-// ── Concurrency guard: serializa las requests al modelo, pero POR (baseUrl+model). ──
-// Antes existía un lock GLOBAL de 1 request para TODOS los agentes/modelos con timeout de
-// 300s. Cuando varios agentes compartían el modelo lento de PC2 la cola crecía, los que
-// esperaban reventaban con "Model lock timeout" y el host RE-ENCOLABA el run → una pila que
-// no drenaba (churn de heartbeats). Ahora:
-//   1. El lock es POR-MODELO (key = baseUrl+model): agentes en backends distintos no se pisan.
-//   2. Si no se adquiere dentro de la ventana NO lanza error: el llamador devuelve un no-op
-//      exitoso (exitCode 0) para que el heartbeat termine limpio y el host NO re-encole.
-const MAX_MODEL_CONCURRENT = 1;
-
-class ModelLockBusyError extends Error {
-  constructor(key: string, waitedMs: number) {
-    super(`Model lock busy for ${key} after ${waitedMs}ms`);
-    this.name = "ModelLockBusyError";
-  }
-}
-
-type ModelLockSlot = { active: number; queue: Array<() => void> };
-const modelLocks = new Map<string, ModelLockSlot>();
-
-function acquireModelLock(
-  key: string,
-  timeoutMs: number,
-  onLog: AdapterExecutionContext["onLog"],
-): Promise<void> {
-  let slot = modelLocks.get(key);
-  if (!slot) {
-    slot = { active: 0, queue: [] };
-    modelLocks.set(key, slot);
-  }
-  const s = slot;
-  return new Promise<void>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout>;
-    const acquire = () => {
-      if (s.active < MAX_MODEL_CONCURRENT) {
-        s.active++;
-        clearTimeout(timer);
-        void onLog("stdout", `[model-lock] ${key} acquired (${s.active}/${MAX_MODEL_CONCURRENT})\n`);
-        resolve();
-      } else {
-        void onLog("stdout", `[model-lock] ${key} queued (${s.queue.length + 1} waiting)\n`);
-        s.queue.push(acquire);
-      }
-    };
-    timer = setTimeout(() => {
-      const idx = s.queue.indexOf(acquire);
-      if (idx >= 0) s.queue.splice(idx, 1);
-      reject(new ModelLockBusyError(key, timeoutMs));
-    }, timeoutMs);
-    acquire();
-  });
-}
-
-function releaseModelLock(key: string, onLog: AdapterExecutionContext["onLog"]): void {
-  const slot = modelLocks.get(key);
-  if (!slot) return;
-  slot.active = Math.max(0, slot.active - 1);
-  void onLog(
-    "stdout",
-    `[model-lock] ${key} released (${slot.active}/${MAX_MODEL_CONCURRENT}, ${slot.queue.length} queued)\n`,
-  );
-  const next = slot.queue.shift();
-  if (next) next();
-}
-
 /** Sentinela que marca un comentario como mensaje-para-el-cliente. Debe coincidir con el plugin de WhatsApp. */
 const WA_SENTINEL = "⟦wa⟧";
 
@@ -388,6 +323,23 @@ async function toolPaperclipApi(
   if (agentId) {
     apiPath = apiPath.replace(/\{\{agentId\}\}/g, agentId);
     apiPath = apiPath.replace(/\{agentId\}/g, agentId);
+  }
+
+  // --- Fix: prefijo /api faltante ---
+  // El modelo a veces emite la ruta sin el prefijo /api (p.ej. `/issues/{id}` o
+  // `/issues/{id}/comments`) en vez de `/api/issues/...`. Como TODAS las rutas del
+  // server viven bajo /api, eso devolvía 404 y el agente NO podía comentar ni cerrar
+  // su tarea (quedaba en "needs a disposition"). Se lo agregamos cuando la ruta
+  // arranca con un recurso conocido de la API pero sin el prefijo.
+  if (
+    apiPath.startsWith("/") &&
+    !apiPath.startsWith("/api/") &&
+    apiPath !== "/api" &&
+    /^\/(issues|companies|agents|approvals|attachments|execution-workspaces)(\/|$)/.test(apiPath)
+  ) {
+    const fixed = `/api${apiPath}`;
+    await onLog("stdout", `[tool:paperclip_api] Normalizado prefijo /api faltante: ${apiPath} → ${fixed}\n`);
+    apiPath = fixed;
   }
 
   // --- Fix: GET /api/agents (missing /companies/{cid}) ---
@@ -1710,27 +1662,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
         : requestBody;
 
-      // Lock POR-MODELO. Si otro agente tiene tomado este mismo (baseUrl+model), esperamos
-      // una ventana acotada; si no se libera, cortamos el heartbeat LIMPIO (exitCode 0) en
-      // vez de reventar → el host no re-encola y el agente reintenta en el próximo ciclo.
-      const modelLockKey = `${baseUrl}::${model}`;
-      const modelLockWaitMs = asNumber(config.modelLockWaitMs, 90_000);
-      try {
-        await acquireModelLock(modelLockKey, modelLockWaitMs, onLog);
-      } catch (lockErr) {
-        if (lockErr instanceof ModelLockBusyError) {
-          await onLog(
-            "stdout",
-            `[model-lock] ${modelLockKey} ocupado — heartbeat omitido limpio (turn ${turnCount})\n`,
-          );
-          return {
-            exitCode: 0, signal: null, timedOut: false,
-            provider: "ollama", biller: "ollama", model, billingType: "fixed", costUsd: 0,
-          };
-        }
-        throw lockErr;
-      }
-
+      // Concurrencia gestionada por el propio llama-server de PC2 (--parallel 2 + cola interna).
+      // Sin lock en el adapter: los requests van directo y PC2 los encola/procesa sin abandonarlos.
       let parsed: OllamaChatResponse;
       try {
         const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1812,8 +1745,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           billingType: "fixed",
           costUsd: 0,
         };
-      } finally {
-        releaseModelLock(modelLockKey, onLog);
       }
 
       if (parsed.error) {
