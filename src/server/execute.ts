@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -138,7 +139,11 @@ const AGENT_TOOLS: OllamaTool[] = [
     function: {
       name: "read_file",
       description:
-        "Read the contents of a file on the local filesystem. Use this to inspect workspace files, agent instructions, scripts, or any file needed to complete the task.",
+        "Read the contents of a file on the local filesystem, with line numbers prefixed as \"N→\". " +
+        "The \"N→\" prefix is NOT part of the file — never copy it into content you write. " +
+        "Use the line numbers to target edits precisely (sed, python) instead of rewriting the whole file. " +
+        "Reading the same unchanged file twice in one run returns a short notice instead of the content: " +
+        "it is already earlier in your context. To re-check a specific part, use bash (grep -n, sed -n).",
       parameters: {
         type: "object",
         properties: {
@@ -178,7 +183,7 @@ const AGENT_TOOLS: OllamaTool[] = [
     function: {
       name: "bash",
       description:
-        "Run a shell command in the workspace directory. Use this to execute scripts, run CLI tools (e.g. curl, python3, ffmpeg), check the environment, or perform any system task. Commands run with a 120-second timeout.",
+        "Run a shell command in the workspace directory. Use this to execute scripts, run CLI tools (e.g. curl, python3, ffmpeg), check the environment, or perform any system task. Commands run with a 40-minute timeout, so long jobs (image or video generation, which queue on a shared GPU) are expected to take several minutes — wait for them instead of giving up or retrying.",
       parameters: {
         type: "object",
         properties: {
@@ -224,23 +229,133 @@ const AGENT_TOOLS: OllamaTool[] = [
 // Tool executors
 // ---------------------------------------------------------------------------
 
+/**
+ * Estado de lecturas de un run: ruta absoluta -> huella del contenido leído.
+ * Sirve para no reinyectar el mismo archivo en el contexto una y otra vez.
+ */
+type ReadState = { hash: string; turn: number; lines: number };
+
+function hashContent(s: string): string {
+  return crypto.createHash("sha1").update(s).digest("hex").slice(0, 12);
+}
+
+/**
+ * Numera las líneas para que el modelo tenga contenido Y coordenadas en la misma
+ * respuesta. Sin esto tiene que alternar `grep -n` (da la línea) con `read_file`
+ * (da el texto), y termina releyendo el archivo entero varias veces por run.
+ * El separador `→` no aparece en código normal: hace evidente que el número no
+ * es parte del archivo.
+ */
+function numberLines(content: string): string {
+  const lines = content.split("\n");
+  const width = String(lines.length).length;
+  return lines.map((l, i) => `${String(i + 1).padStart(width, " ")}→${l}`).join("\n");
+}
+
 async function toolReadFile(
   args: Record<string, unknown>,
   cwd: string,
   onLog: AdapterExecutionContext["onLog"],
+  readState?: Map<string, ReadState>,
+  currentTurn?: number,
 ): Promise<string> {
   const rawPath = asString(args.path, "") || asString(args.file_path, "") || asString(args.filepath, "");
   if (!rawPath) return "Error: path is required";
   const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
   try {
     const content = await fs.readFile(resolved, "utf8");
+    const hash = hashContent(content);
+    const prev = readState?.get(resolved);
+
+    // Ya lo leyó en este run y NO cambió: devolver un aviso corto en vez de
+    // reinyectar el archivo. Releer 50 KB siete veces llena la ventana de
+    // contexto sin aportar un solo dato nuevo.
+    if (prev && prev.hash === hash) {
+      await onLog(
+        "stdout",
+        `[tool:read_file] ${resolved} SIN CAMBIOS desde el turno ${prev.turn} — no se reinyecta (${content.length} chars ahorrados)\n`,
+      );
+      return (
+        `Ya leíste este archivo en el turno ${prev.turn} de este run y NO cambió desde entonces ` +
+        `(${prev.lines} líneas, huella ${hash}).\n\n` +
+        `El contenido sigue en tu contexto más arriba: buscalo ahí en vez de volver a leerlo.\n\n` +
+        `Si necesitás ubicar algo puntual, usá bash sobre líneas concretas:\n` +
+        `  grep -n "loQueBuscás" ${rawPath}\n` +
+        `  sed -n '120,150p' ${rawPath}\n\n` +
+        `Si ya lo editaste y querés confirmar el cambio, pedí un veredicto en vez del archivo:\n` +
+        `  node --check ${rawPath}\n` +
+        `  git diff --stat -- ${rawPath}`
+      );
+    }
+
+    const numbered = numberLines(content);
+    readState?.set(resolved, {
+      hash,
+      turn: currentTurn ?? 0,
+      lines: content.split("\n").length,
+    });
     await onLog("stdout", `[tool:read_file] ${resolved} (${content.length} chars)\n`);
-    return content;
+    return (
+      `[Las líneas van numeradas como "N→". El "N→" NO es parte del archivo: ` +
+      `no lo copies si escribís contenido.]\n\n${numbered}`
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await onLog("stdout", `[tool:read_file] Error reading ${resolved}: ${msg}\n`);
     return `Error reading file: ${msg}`;
   }
+}
+
+// ── Guardia de workspace ───────────────────────────────────────────
+// Cuando el agente corre en un worktree aislado, tiene PROHIBIDO tocar el
+// checkout principal: ese árbol lo comparten el humano y los demás agentes, y
+// el daño sobrevive entre runs (si el run topa el límite de turnos y lo
+// despiertan, relee el archivo que ya rompió y le apila otro intento encima).
+//
+// La prohibición ya estaba escrita en AGENTS.md y en la descripción de la
+// tarea. No alcanzó: el 27-ago-2026 el worker de ONEA-774 escribió a mano
+// `<raíz>/src/db.js` en cuatro runs seguidos, aun con la regla recién
+// actualizada. El motivo es que para prohibir la ruta hay que NOMBRARLA, y en
+// un modelo de atención lineal el token de la ruta sobrevive mejor que la
+// negación que lo acompaña. Prohibir por prosa enseña la ruta.
+//
+// Por eso el límite es mecánico: el comando no llega a ejecutarse.
+function escaparRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Raíz del checkout principal, o null si el cwd no es un worktree de Paperclip. */
+function checkoutPrincipalDe(cwd: string): string | null {
+  const marca = "/.paperclip/worktrees/";
+  const i = cwd.indexOf(marca);
+  return i === -1 ? null : cwd.slice(0, i);
+}
+
+/**
+ * Devuelve el mensaje de rechazo si `texto` nombra el checkout principal, o
+ * null si está limpio. Las rutas que apuntan a un worktree son legítimas.
+ */
+function violaWorkspace(texto: string, cwd: string): string | null {
+  const raiz = checkoutPrincipalDe(cwd);
+  if (!raiz) return null; // fuera de un worktree no hay nada que aislar
+  // La raíz seguida de cualquier cosa que NO sea el segmento de worktrees.
+  const re = new RegExp(`${escaparRegExp(raiz)}(?!/\\.paperclip/worktrees/)(/[^\\s"'\`;|&)]*)?`, "g");
+  const encontrado = texto.match(re);
+  if (!encontrado?.length) return null;
+
+  const ofensor = encontrado[0];
+  const relativa = ofensor.startsWith(`${raiz}/`) ? ofensor.slice(raiz.length + 1) : ".";
+  return [
+    "RECHAZADO por el guardia de workspace: el comando apunta al checkout principal,",
+    "que comparten el humano y los demás agentes. No se ejecutó nada.",
+    "",
+    `Tu workspace es: ${cwd}`,
+    "",
+    `Escribiste una ruta absoluta a otro árbol. Usá la ruta RELATIVA: ${relativa}`,
+    "",
+    "El nombre del archivo que trae la tarea te dice CUÁL archivo es, no DÓNDE",
+    "escribirlo. El dónde siempre es tu directorio actual.",
+  ].join("\n");
 }
 
 async function toolWriteFile(
@@ -252,6 +367,11 @@ async function toolWriteFile(
   const content = typeof args.content === "string" ? args.content : typeof args.text === "string" ? args.text : "";
   if (!rawPath) return "Error: path is required";
   const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+  const fueraDelWorkspace = violaWorkspace(resolved, cwd);
+  if (fueraDelWorkspace) {
+    await onLog("stdout", `[tool:write_file] RECHAZADO (fuera del workspace): ${resolved}\n`);
+    return fueraDelWorkspace;
+  }
   try {
     await fs.mkdir(path.dirname(resolved), { recursive: true });
     await fs.writeFile(resolved, content, "utf8");
@@ -264,6 +384,74 @@ async function toolWriteFile(
   }
 }
 
+// ── Guardia de integridad ──────────────────────────────────────────
+// Enumerar comandos prohibidos es un juego que no se gana. Le prohibimos `>>`,
+// le prohibimos `write_file` sobre archivos existentes, le prohibimos las rutas
+// absolutas — y el 27-ago-2026 inventó una cuarta forma que ninguna regla cubría:
+//
+//   head -n 724 src/db.js > p1 && tail -n +821 src/db.js > p2 && cat p1 blq p2 > nuevo
+//
+// Las líneas 725-820 se evaporaron: 122 líneas, 5 funciones completas, SyntaxError.
+// Corrió `node --check` dos veces, lo vio fallar las dos, y siguió cortando el mismo
+// archivo roto. Nunca se le ocurrió `git checkout --` para recuperarse.
+//
+// Así que no enumeramos técnicas: hacemos cumplir un INVARIANTE. Después de cada
+// comando, todo archivo .js/.jsx rastreado que haya cambiado tiene que seguir
+// parseando. Si no parsea, lo restauramos desde git y se lo decimos. Esto cubre
+// también las técnicas que todavía no inventó.
+const EXT_PARSEABLE = /\.(js|jsx|cjs|mjs)$/;
+
+function ejecutar(cmd: string, cwd: string): string | null {
+  try {
+    return execFileSync("/bin/sh", ["-c", cmd], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
+/** Archivos .js rastreados por git que difieren de HEAD. */
+function jsModificados(cwd: string): string[] {
+  const salida = ejecutar("git diff --name-only HEAD --", cwd);
+  if (salida === null) return []; // sin git: no hay red de seguridad que ofrecer
+  return salida.split("\n").filter((f) => f && EXT_PARSEABLE.test(f));
+}
+
+/**
+ * Restaura los archivos que el comando dejó sin parsear y devuelve el aviso,
+ * o null si todo quedó sano.
+ */
+function restaurarRotos(cwd: string, antesRotos: Set<string>): string | null {
+  const rotos: string[] = [];
+  for (const archivo of jsModificados(cwd)) {
+    // Un archivo que YA estaba roto antes de este comando no es culpa de este
+    // comando: puede estar arreglándolo a medias. Solo actuamos sobre lo nuevo.
+    if (antesRotos.has(archivo)) continue;
+    const abs = path.resolve(cwd, archivo);
+    if (ejecutar(`node --check ${JSON.stringify(abs)}`, cwd) === null) rotos.push(archivo);
+  }
+  if (!rotos.length) return null;
+
+  const restaurados: string[] = [];
+  for (const archivo of rotos) {
+    if (ejecutar(`git checkout -- ${JSON.stringify(archivo)}`, cwd) !== null) restaurados.push(archivo);
+  }
+  return [
+    "⚠️ TU COMANDO DEJÓ UN ARCHIVO QUE NO COMPILA. Lo restauré desde git.",
+    "",
+    `Archivos: ${rotos.join(", ")}`,
+    restaurados.length === rotos.length
+      ? "Estado: revertidos al contenido de HEAD. Tus cambios en ellos SE PERDIERON."
+      : `Estado: revertí ${restaurados.join(", ") || "ninguno"}; los demás siguen rotos.`,
+    "",
+    "Casi siempre es cirugía por número de línea: `head -n N`, `tail -n +M`, `sed -n 'a,bp'`",
+    "y después `cat` para rearmar. Si los números no encajan exactamente, el pedazo del",
+    "medio desaparece sin que nada te avise.",
+    "",
+    "Insertá por ANCLAJE (el script de python de tu AGENTS.md): busca un texto único y",
+    "escribe alrededor. No depende de números de línea, así que no puede perder nada.",
+  ].join("\n");
+}
+
 async function toolBash(
   args: Record<string, unknown>,
   cwd: string,
@@ -274,23 +462,221 @@ async function toolBash(
   const command = asString(args.command, "") || asString(args.cmd, "");
   if (!command) return "Error: command is required";
   await onLog("stdout", `[tool:bash] $ ${command}\n`);
+  const fueraDelWorkspace = violaWorkspace(command, cwd);
+  if (fueraDelWorkspace) {
+    await onLog("stdout", "[tool:bash] RECHAZADO (apunta al checkout principal)\n");
+    return fueraDelWorkspace;
+  }
+  // Foto de qué estaba roto ANTES, para no culpar a este comando de daño ajeno.
+  const rotosAntes = new Set(
+    jsModificados(cwd).filter((f) => ejecutar(`node --check ${JSON.stringify(path.resolve(cwd, f))}`, cwd) === null),
+  );
   try {
     const { stdout, stderr } = await execFileAsync("/bin/sh", ["-c", command], {
       cwd,
       env: { ...process.env, ...env } as NodeJS.ProcessEnv,
-      timeout: 900_000,
+      // 40 min. ComfyUI es un recurso compartido y encola: un run_producto_escena.sh
+      // espera turno para DOS trabajos (escena + armonizado). Con 15 min se cortaba
+      // a mitad y el agente reportaba un fallo que no existia.
+      timeout: 2_400_000,
       maxBuffer: 1024 * 1024 * 4, // 4MB
     });
     const output = [stdout, stderr].filter(Boolean).join("\n").trim();
     if (output) await onLog("stdout", `${output}\n`);
+    const aviso = restaurarRotos(cwd, rotosAntes);
+    if (aviso) {
+      await onLog("stdout", "[tool:bash] INTEGRIDAD: archivo sin compilar, restaurado desde git\n");
+      return `${output || "(no output)"}\n\n${aviso}`;
+    }
     return output || "(no output)";
   } catch (err: unknown) {
     const execErr = err as { stdout?: string; stderr?: string; message?: string };
     const output = [execErr.stdout, execErr.stderr].filter(Boolean).join("\n").trim();
     const msg = output || execErr.message || String(err);
     await onLog("stdout", `[tool:bash] Error: ${msg}\n`);
+    // Un comando que falla igual puede haber dejado el archivo a medio escribir.
+    const aviso = restaurarRotos(cwd, rotosAntes);
+    if (aviso) {
+      await onLog("stdout", "[tool:bash] INTEGRIDAD: archivo sin compilar, restaurado desde git\n");
+      return `Command failed: ${msg}\n\n${aviso}`;
+    }
     return `Command failed: ${msg}`;
   }
+}
+
+// Directorio donde aterrizan las piezas terminadas. Es el unico lugar que esta
+// verificacion mira: no intenta validar rutas arbitrarias.
+const DIR_ENTREGABLES = "/Users/marthariveros/marca-onedigital/generadas";
+
+// Nombres de salida de ComfyUI: instagram_post_00025_.png, armonizada_00012_.png
+const RE_SALIDA_COMFY = /\b[A-Za-z0-9_-]+_\d{4,6}_\.(?:png|jpe?g|webp)\b/g;
+const RE_RUTA_ABS = /\/Users\/[A-Za-z0-9._/-]+\.(?:png|jpe?g|webp|mp4)\b/g;
+
+/**
+ * Detecta entregables INVENTADOS.
+ *
+ * El agente declaro dos veces "el script se ejecuto con exito y la pieza fue
+ * generada" citando `instagram_post_00025_.png` —un archivo de cinco dias
+ * antes— sin haber ejecutado nada: cero llamadas a bash en toda la corrida.
+ * Incluso agrego una critica visual de una imagen que nunca miro. Solo se
+ * detecto comparando fechas de archivo a mano.
+ *
+ * Regla: si el cuerpo afirma haber generado una pieza, tiene que existir al
+ * menos un archivo en el directorio de entregables modificado DURANTE esta
+ * corrida. Y toda ruta absoluta citada tiene que existir de verdad.
+ *
+ * Devuelve null si esta todo bien, o el texto del rechazo.
+ */
+async function verificarEntregables(
+  cuerpo: string,
+  inicioCorrida: number,
+): Promise<string | null> {
+  const citadas = [
+    ...(cuerpo.match(RE_SALIDA_COMFY) ?? []),
+    ...(cuerpo.match(RE_RUTA_ABS) ?? []),
+  ];
+  if (citadas.length === 0) return null;   // no afirma nada: no hay que verificar
+
+  // 1. Rutas citadas que no existen: se AVISA, no se rechaza.
+  //
+  //    Rechazar por esto fue un error caro. Un reporte largo llega truncado, el
+  //    reparador lo cierra, y queda una ruta cortada que no existe. La guardia lo
+  //    leyo como entregable inventado, rechazo un reporte legitimo, y el agente
+  //    entendio que su trabajo no valia: se puso a REGENERAR dos piezas que ya
+  //    estaban bien.
+  //
+  //    Una ruta cortada no es una fabricacion. El unico sintoma que de verdad
+  //    distingue el invento es el de abajo: no se produjo NADA durante la tarea.
+  const inexistentes: string[] = [];
+  for (const ruta of cuerpo.match(RE_RUTA_ABS) ?? []) {
+    try { await fs.stat(ruta); } catch { inexistentes.push(ruta); }
+  }
+
+  // 2. Algo tiene que haberse producido DURANTE esta corrida.
+  let masReciente = 0;
+  let nombreReciente = "";
+  try {
+    for (const nombre of await fs.readdir(DIR_ENTREGABLES)) {
+      if (!/\.(?:png|jpe?g|webp)$/i.test(nombre)) continue;
+      const st = await fs.stat(path.join(DIR_ENTREGABLES, nombre));
+      if (st.mtimeMs > masReciente) { masReciente = st.mtimeMs; nombreReciente = nombre; }
+    }
+  } catch {
+    return null;   // no se puede leer el directorio: no bloquear por eso
+  }
+
+  if (masReciente >= inicioCorrida) {
+    // Hubo produccion real: el reporte es legitimo aunque cite alguna ruta
+    // cortada por el truncado.
+    return null;
+  }
+
+  {
+    const hs = ((inicioCorrida - masReciente) / 3_600_000).toFixed(1);
+    return `Estas reportando una pieza generada, pero durante esta tarea NO SE PRODUJO NINGUN ARCHIVO.\n`
+      + `El mas reciente en ${DIR_ENTREGABLES} es "${nombreReciente}", de ${hs} horas ANTES de que empezaras.\n\n`
+      + `Archivos que citaste: ${citadas.slice(0, 4).join(", ")}\n`
+      + (inexistentes.length ? `Y estos ni siquiera existen: ${inexistentes.slice(0, 3).join(", ")}\n` : "")
+      + `\n`
+      + `No inventes resultados. Ejecuta el script de verdad, o reporta el fallo y deja la tarea\n`
+      + `bloqueada: un fallo reportado con honestidad es un resultado util, una entrega inventada\n`
+      + `hace que no se pueda confiar en ninguna otra.`;
+  }
+  return null;
+}
+
+/**
+ * Repara JSON con saltos de linea o tabs CRUDOS dentro de las cadenas.
+ *
+ * El modelo escribe reportes multilinea y mete el salto literal en vez de \\n,
+ * lo que produce JSON invalido. El servidor de Paperclip responde **HTTP 500 en
+ * vez de 400**, asi que el modelo no entiende que el cuerpo esta mal: reintenta
+ * el mismo cuerpo una y otra vez. Medido en una tarea real: el trabajo estuvo
+ * listo en 2 turnos y se gastaron 16 mas en ese bucle.
+ *
+ * Recorre la cadena sabiendo si esta dentro de un literal y escapa los caracteres
+ * de control que encuentra ahi. No intenta adivinar comillas sin escapar: eso es
+ * ambiguo. Devuelve null si no habia nada que reparar o si sigue sin parsear.
+ */
+function repararJsonCrudo(cuerpo: string): string | null {
+  try { JSON.parse(cuerpo); return null; } catch { /* hay que repararlo */ }
+
+  let salida = "";
+  let dentro = false;
+  let escapado = false;
+  for (const ch of cuerpo) {
+    if (escapado) { salida += ch; escapado = false; continue; }
+    if (ch === "\\") { salida += ch; escapado = true; continue; }
+    if (ch === '"') { dentro = !dentro; salida += ch; continue; }
+    if (dentro && (ch === "\n" || ch === "\r" || ch === "\t")) {
+      salida += ch === "\n" ? "\\n" : ch === "\r" ? "\\r" : "\\t";
+      continue;
+    }
+    salida += ch;
+  }
+  try { JSON.parse(salida); return salida; } catch { /* probar el cierre */ }
+
+  // Segundo intento: el cuerpo llega CORTADO a mitad de camino. Pasa cuando el
+  // modelo se queda sin salida escribiendo un reporte largo — medido: 482 bytes
+  // terminando en "run_producto_escena.sh \". Sin esto el modelo reintenta el
+  // mismo cuerpo incompleto para siempre; con esto al menos el reporte llega
+  // recortado y la tarea avanza.
+  let cerrado = salida;
+  if (escapado || cerrado.endsWith("\\")) cerrado = cerrado.slice(0, -1);
+  let enCadena = false, esc = false, llaves = 0, corchetes = 0;
+  for (const ch of cerrado) {
+    if (esc) { esc = false; continue; }
+    if (ch === "\\") { esc = true; continue; }
+    if (ch === '"') { enCadena = !enCadena; continue; }
+    if (enCadena) continue;
+    if (ch === "{") llaves++; else if (ch === "}") llaves--;
+    else if (ch === "[") corchetes++; else if (ch === "]") corchetes--;
+  }
+  if (enCadena) cerrado += '…"';
+  cerrado += "]".repeat(Math.max(0, corchetes)) + "}".repeat(Math.max(0, llaves));
+  try { JSON.parse(cerrado); return cerrado; } catch { return null; }
+}
+
+/**
+ * Comentarios ya publicados CON EXITO en esta corrida, por issue.
+ *
+ * El modelo no verifica si su comentario anterior funciono antes de reintentar:
+ * medido en una tarea real, publico el MISMO reporte 6 veces, los seis con
+ * HTTP 200. De 13 turnos, 2 fueron trabajo y 11 reintentos de reporte.
+ *
+ * Solo se registra lo que se publico bien. Si el envio fallo, el reintento es
+ * legitimo y tiene que pasar.
+ */
+const comentariosPublicados = new Map<string, Set<string>>();
+
+/**
+ * Huella del cuerpo COMPLETO, con las claves ordenadas.
+ *
+ * Primero se deduplicaban solo los comentarios; el modelo dejo de repetir el
+ * comentario y empezo a repetir el PATCH de estado — diez veces, todas con
+ * HTTP 200. El problema no es que repita comentarios: es que **no reconoce el
+ * exito**. Recibe 200 y sigue igual, asi que hay que mirar la peticion entera.
+ */
+function huellaCuerpo(bodyStr: string): string | null {
+  try {
+    const b = JSON.parse(bodyStr) as Record<string, unknown>;
+    const orden: Record<string, unknown> = {};
+    for (const k of Object.keys(b).sort()) {
+      const v = b[k];
+      orden[k] = typeof v === "string" ? v.trim().replace(/\s+/g, " ").toLowerCase() : v;
+    }
+    return crypto.createHash("sha1").update(JSON.stringify(orden)).digest("hex");
+  } catch { return null; }
+}
+
+function describeCuerpo(bodyStr: string): string {
+  try {
+    const b = JSON.parse(bodyStr) as Record<string, unknown>;
+    const partes: string[] = [];
+    if (typeof b.status === "string") partes.push(`status: ${b.status}`);
+    if (b.body ?? b.comment) partes.push("un comentario");
+    return partes.length ? partes.join(" y ") : "esa misma peticion";
+  } catch { return "esa misma peticion"; }
 }
 
 async function toolPaperclipApi(
@@ -441,6 +827,39 @@ async function toolPaperclipApi(
     await onLog("stdout", `[tool:paperclip_api] Rewrote ${blockersMatch[0]} → PATCH ${correctPath} blocked\n`);
   }
 
+  // --- Comentarios: forzar la ruta canonica /api/issues/{id}/comments ---
+  // El endpoint de comentarios NO esta anidado bajo la compania. La forma
+  // company-scoped no existe y devuelve 404.
+  //
+  // EVIDENCIA (run 5de403b5, ONEA-816, 08-sep-2026): el worker abrio el run
+  // usando la ruta correcta en el turno 1, y al cerrar invento
+  // `/api/companies/{cid}/issues/{id}/comments` y la repitio TRES veces contra
+  // tres 404 seguidos; despues mando el projectId en el lugar del issueId sobre
+  // esa misma ruta mala. Trece de los cincuenta turnos del run se fueron ahi, y
+  // el run murio en maxToolTurns. La ruta correcta ya estaba en la descripcion
+  // de la herramienta y en AGENTS.md: tenerla escrita no alcanzo. Por eso la
+  // correccion vive aca y no en el prompt.
+  const comentarioAnidado = apiPath.match(
+    /^\/api\/companies\/[^/]+\/issues\/([^/]+)\/comments(\/.*)?$/,
+  );
+  if (comentarioAnidado) {
+    const original = apiPath;
+    apiPath = `/api/issues/${comentarioAnidado[1]}/comments${comentarioAnidado[2] ?? ""}`;
+    await onLog("stdout", `[tool:paperclip_api] Reescrito ${original} → ${apiPath}\n`);
+  }
+
+  // El id que quedo en la ruta de comentarios puede no ser un issue: en el mismo
+  // run el modelo puso ahi el companyId y el projectId. El companyId se detecta
+  // sin consultar al servidor, asi que se corrige antes de gastar la peticion.
+  const idEnComentario = apiPath.match(/^\/api\/issues\/([^/]+)\/comments(?:\/|$)/);
+  if (idEnComentario && companyId && idEnComentario[1] === companyId && currentTaskId) {
+    apiPath = apiPath.replace(`/api/issues/${companyId}/`, `/api/issues/${currentTaskId}/`);
+    await onLog(
+      "stdout",
+      `[tool:paperclip_api] El id de la ruta era el companyId → corregido a la tarea actual ${currentTaskId}\n`,
+    );
+  }
+
   // --- Substitute template placeholders in BODY ---
   if (bodyStr) {
     if (currentTaskId) {
@@ -496,6 +915,84 @@ async function toolPaperclipApi(
     } catch { /* ignore */ }
   }
 
+  // --- Inject unblockDescriptor when transitioning an issue to "blocked" ---
+  // Paperclip rejects that transition with HTTP 422 unless the body carries
+  // unresolved blockers, a pending approval, or an unblockDescriptor. The correct
+  // shape needs BOTH owner and action ({"action":"resolve_manually"} alone is a 400).
+  //
+  // The shape is documented in AGENTS.md and the model still omits it: it burns a
+  // turn on the 422, then retries without the comment, so the explanation of WHY
+  // the task is blocked is lost and the issue lands blocked and mute. This has to
+  // be enforced here, not asked for in prose.
+  if (method === "PATCH" && /\/api\/issues\/[^/]+\/?$/.test(apiPath) && bodyStr && agentId) {
+    try {
+      const parsedBody = JSON.parse(bodyStr) as Record<string, unknown>;
+      const hasBlockers = Array.isArray(parsedBody.blockedByIssueIds)
+        && (parsedBody.blockedByIssueIds as unknown[]).length > 0;
+      if (parsedBody.status === "blocked" && !parsedBody.unblockDescriptor && !hasBlockers) {
+        parsedBody.unblockDescriptor = { owner: { agentId }, action: "resolve_manually" };
+        bodyStr = JSON.stringify(parsedBody);
+        await onLog("stdout", `[tool:paperclip_api] Added missing unblockDescriptor (owner=${agentId})\n`);
+      }
+    } catch { /* ignore */ }
+  }
+
+  // --- Reparar JSON con saltos de linea crudos ---
+  // Va PRIMERO: todo lo que sigue hace JSON.parse del cuerpo y fallaria en silencio.
+  if (bodyStr) {
+    const reparado = repararJsonCrudo(bodyStr);
+    if (reparado) {
+      bodyStr = reparado;
+      await onLog("stdout", `[tool:paperclip_api] JSON reparado: saltos de linea crudos escapados\n`);
+    }
+  }
+
+  // --- Verificacion de entregables inventados ---
+  // Se aplica solo cuando el agente AFIRMA un resultado: al comentar o al pasar
+  // la tarea a done/in_review. Ver verificarEntregables().
+  const afirmaResultado =
+    (method === "POST" && /\/comments\/?$/.test(apiPath)) ||
+    (method === "PATCH" && /\/api\/issues\/[^/]+\/?$/.test(apiPath) && /"status"\s*:\s*"(?:done|in_review)"/.test(bodyStr ?? ""));
+  if (afirmaResultado && bodyStr) {
+    const inicio = Number(env.PAPERCLIP_RUN_STARTED_AT);
+    if (Number.isFinite(inicio) && inicio > 0) {
+      const problema = await verificarEntregables(bodyStr, inicio);
+      if (problema) {
+        await onLog("stdout", `[tool:paperclip_api] RECHAZADO: entregable no verificable\n`);
+        return `Error: ${problema}`;
+      }
+    }
+  }
+
+  // --- Cortar el comentario repetido ---
+  // Si este texto ya se publico con exito en esta corrida, no se manda de nuevo.
+  const idIssue = (apiPath.match(/\/api\/issues\/([^/]+)/) ?? [])[1] ?? "";
+  const esMutacion = (method === "PATCH" || method === "POST") && Boolean(bodyStr);
+  const huella = esMutacion && bodyStr ? huellaCuerpo(bodyStr) : null;
+
+  // El anti-duplicado indexa por el id que viene en la ruta, pero el reintento
+  // por 404 publica en la tarea actual. Si solo se mirara el id de la ruta, un
+  // comentario redirigido queda registrado bajo la tarea y la repeticion —que
+  // vuelve a llegar con el id malo— no coincide con nada y pasa.
+  //
+  // EVIDENCIA (run 7b737439, ONEA-819): el mismo comentario se publico TRES
+  // veces. El reintento funciono las tres, y las tres esquivaron el corte.
+  // Por eso el destino del reintento tambien cuenta como clave.
+  const clavesDedupe = [idIssue];
+  if (currentTaskId && idIssue !== currentTaskId && /^\/api\/issues\/[^/]+\/comments$/.test(apiPath)) {
+    clavesDedupe.push(currentTaskId);
+  }
+  const yaPublicado = huella
+    ? clavesDedupe.some((k) => k && comentariosPublicados.get(k)?.has(huella))
+    : false;
+  if (yaPublicado) {
+    await onLog("stdout", `[tool:paperclip_api] RECHAZADO: peticion duplicada\n`);
+    return `Error: ya enviaste ${describeCuerpo(bodyStr!)} en esta tarea y se guardó correctamente.\n`
+      + "El servidor respondió 200: funcionó. Repetirlo no cambia nada.\n\n"
+      + "Si ya terminaste el trabajo y reportaste, la tarea está lista: TERMINÁ.\n"
+      + "Si te falta algo, hacelo con una petición DISTINTA (otro comentario, otro estado).";
+  }
+
   if (!apiPath.startsWith("/api/")) return "Error: path must start with /api/";
 
   const url = `${apiBase}${apiPath}`;
@@ -506,17 +1003,82 @@ async function toolPaperclipApi(
     if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
     if (env.PAPERCLIP_RUN_ID) headers["X-Paperclip-Run-Id"] = env.PAPERCLIP_RUN_ID;
 
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method,
       headers,
       ...(bodyStr ? { body: bodyStr } : {}),
     });
 
-    const text = await res.text();
+    let text = await res.text();
     await onLog("stdout", `[tool:paperclip_api] HTTP ${res.status}\n`);
+
+    // Un comentario contra un id que no es un issue da 404. El modelo no lo lee
+    // como "id equivocado" sino como "ruta equivocada", y se pone a probar rutas:
+    // en el run 5de403b5 mando el projectId aca y quemo turnos hasta el limite.
+    // El destino correcto casi siempre es la tarea asignada, y a diferencia del
+    // companyId el projectId no se puede descartar sin preguntarle al servidor.
+    // Por eso el reintento va aca: una sola vez, solo en 404, y solo cuando hay
+    // otra tarea a la que apuntar.
+    const comentarioFallido =
+      res.status === 404 &&
+      method === "POST" &&
+      currentTaskId &&
+      apiPath.match(/^\/api\/issues\/([^/]+)\/comments$/);
+    if (comentarioFallido && comentarioFallido[1] !== currentTaskId) {
+      const rutaCorregida = `/api/issues/${currentTaskId}/comments`;
+      await onLog(
+        "stdout",
+        `[tool:paperclip_api] 404 sobre un id que no es un issue → reintento unico en ${rutaCorregida}\n`,
+      );
+      res = await fetch(`${apiBase}${rutaCorregida}`, {
+        method,
+        headers,
+        ...(bodyStr ? { body: bodyStr } : {}),
+      });
+      text = await res.text();
+      await onLog("stdout", `[tool:paperclip_api] HTTP ${res.status} (reintento)\n`);
+      if (res.ok) {
+        apiPath = rutaCorregida;
+        // El comentario quedo publicado en la tarea actual: el anti-duplicado
+        // tiene que registrarlo ahi, no bajo el id que fallo.
+        if (huella) {
+          let vistos = comentariosPublicados.get(currentTaskId);
+          if (!vistos) { vistos = new Set(); comentariosPublicados.set(currentTaskId, vistos); }
+          vistos.add(huella);
+        }
+        return (
+          `${text}\n\n[adapter] El comentario se publico en ${rutaCorregida}. ` +
+          `El id que mandaste no era un issue.\n` +
+          `La ruta de comentarios es SIEMPRE /api/issues/<issue-uuid>/comments: ` +
+          `nunca lleva /companies/, y el id es el del issue, no el del proyecto ni el de la compania.\n` +
+          `Ya quedo publicado: NO lo vuelvas a mandar.`
+        );
+      }
+    }
+
+    // Registrar el comentario SOLO si se publico bien: si fallo, el reintento
+    // es legitimo y tiene que poder pasar.
+    if (res.ok && idIssue && huella) {
+      let vistos = comentariosPublicados.get(idIssue);
+      if (!vistos) { vistos = new Set(); comentariosPublicados.set(idIssue, vistos); }
+      vistos.add(huella);
+    }
     if (res.status >= 400 && bodyStr) {
       const preview = bodyStr.length > 300 ? bodyStr.slice(0, 300) + "…" : bodyStr;
       await onLog("stdout", `[tool:paperclip_api] Request body was: ${preview}\n`);
+      // En un 5xx el cuerpo recortado no alcanza para diagnosticar: hace falta
+      // saber que dijo el SERVIDOR y como termina el cuerpo. Un 500 que se repite
+      // en bucle cuesta decenas de turnos, asi que conviene dejar el rastro.
+      if (res.status >= 500) {
+        await onLog("stdout", `[tool:paperclip_api] Respuesta del servidor: ${text.slice(0, 600)}\n`);
+        await onLog("stdout", `[tool:paperclip_api] Cuerpo: ${bodyStr.length} bytes · final: ${JSON.stringify(bodyStr.slice(-200))}\n`);
+        let valido = true;
+        try { JSON.parse(bodyStr); } catch (e) {
+          valido = false;
+          await onLog("stdout", `[tool:paperclip_api] El cuerpo NO es JSON valido: ${e instanceof Error ? e.message : String(e)}\n`);
+        }
+        if (valido) await onLog("stdout", `[tool:paperclip_api] El cuerpo SI es JSON valido — el 500 viene de otra parte\n`);
+      }
     }
     // Truncate very large responses
     return text.length > 8000 ? text.slice(0, 8000) + "\n...(truncated)" : text;
@@ -965,7 +1527,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     asString(config.ollamaApiKey, "") ||
     apiKey;
   const enableToolLoop = asBoolean(config.enableToolLoop, true);
-  const maxToolTurns = Math.min(Math.max(1, asNumber(config.maxToolTurns, 25)), 50);
+  const maxToolTurns = Math.min(Math.max(1, asNumber(config.maxToolTurns, 25)), 60);
   const disableBash = asBoolean(config.disableBash, false);
   // Workers execute assigned tasks and report to superior — they don't create subtasks
   const disableSubtaskCreation = asBoolean(config.disableSubtaskCreation, false);
@@ -999,6 +1561,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     (envApiKey && typeof envApiKey === "object" && typeof (envApiKey as Record<string, unknown>).value === "string" && ((envApiKey as Record<string, unknown>).value as string).trim().length > 0);
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
+  // Marca de inicio: la usa la verificacion de entregables para distinguir un
+  // archivo producido en esta corrida de uno viejo que el modelo cito de memoria.
+  env.PAPERCLIP_RUN_STARTED_AT = String(Date.now());
   await onLog("stdout", `[paperclip] DEBUG context keys: ${JSON.stringify(Object.keys(context))}\n`);
   await onLog("stdout", `[paperclip] DEBUG context.taskId=${JSON.stringify(context.taskId)}\n`);
   await onLog("stdout", `[paperclip] DEBUG context.issueId=${JSON.stringify(context.issueId)}\n`);
@@ -1133,6 +1698,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const skillsPrompt = await buildSkillsSystemPrompt(config);
   const availableSkills = await loadSkillEntries(config);
   const loadedSkillsThisRun = new Set<string>();
+  // Archivos ya leídos en este run: evita reinyectar el mismo contenido sin cambios.
+  const readFilesThisRun = new Map<string, ReadState>();
   if (availableSkills.length > 0) {
     // console.log → log del servidor (onLog va solo al log del run, que no se consulta fácil).
     console.log(
@@ -1302,7 +1869,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           (issueProjectId ? `projectId: ${issueProjectId}\n` : "") +
           // For WhatsApp tasks, hide the parent UUID: the worker must answer the customer in
           // THIS issue, not post to the parent (that caused responses landing on the wrong issue).
-          (issueParentId && !isWhatsAppTask ? `Parent issue UUID: ${issueParentId}\n` : "") +
+          //
+          // Cuando NO hay padre hay que decirlo, no callarlo. AGENTS.md marca el Paso 5
+          // (notificar al superior) como REQUIRED y ademas prohibe saltearlo; si la linea
+          // simplemente falta, el modelo queda con un paso obligatorio sin destino y lo
+          // rellena adivinando. En ONEA-816 (parentId=null) agarro el projectId, que era el
+          // UUID mas cercano en su contexto, y quemo 13 de sus 50 turnos contra 404.
+          // El silencio es lo que el modelo completa: la ausencia se declara.
+          (isWhatsAppTask
+            ? `Parent issue UUID: NO APLICA — respondele al cliente en ESTE issue (${wakeTaskId}). ` +
+              `No notifiques a ningun otro issue.\n`
+            : issueParentId
+              ? `Parent issue UUID: ${issueParentId}\n`
+              : `Parent issue UUID: NINGUNO — esta tarea no tiene padre. ` +
+                `Omiti el paso de notificar al superior y cerra normalmente. ` +
+                `NO uses el projectId, el goalId ni ningun otro UUID en su lugar.\n`) +
           `Description: ${issueDesc}\n` +
           `\nSkip the inbox check. Start working on this task immediately.\n` +
           `When you need to update this issue, use this exact UUID in API paths: ${wakeTaskId}\n` +
@@ -1832,7 +2413,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             toolResult = await toolLoadSkill(toolArgs, availableSkills, loadedSkillsThisRun, onLog);
             break;
           case "read_file":
-            toolResult = await toolReadFile(toolArgs, cwd, onLog);
+            toolResult = await toolReadFile(toolArgs, cwd, onLog, readFilesThisRun, turnCount);
             break;
           case "write_file":
             toolResult = await toolWriteFile(toolArgs, cwd, onLog);
