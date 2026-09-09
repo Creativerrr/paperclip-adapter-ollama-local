@@ -817,10 +817,39 @@ const comentariosPublicados = new Map<string, Set<string>>();
  */
 const afirmoEdicion = new Map<string, string>();
 
+/**
+ * Valores que solo existen como EJEMPLO dentro de AGENTS.md. Si aparecen en un
+ * comentario, no salieron de ninguna corrida: fueron copiados del documento.
+ *
+ * EVIDENCIA (ONEA-832, 09-sep-2026): el Frontend informo "4 lineas modificadas
+ * (4 4 src/db.js)" y "Huella: b7e4a449b3d0". Su diff real era `2 1` y habia
+ * dejado una linea duplicada. Esa huella es, textual, la del bloque "Esta bien
+ * asi" de su propio AGENTS.md, linea 524. La seccion que le enseña a pegar
+ * evidencia real le estaba sirviendo una evidencia falsa lista para copiar.
+ *
+ * El ejemplo ya se reemplazo por marcadores `<...>` en los AGENTS.md, pero el
+ * literal sigue vivo en el historial de sesiones y en los backups, asi que la
+ * herramienta lo bloquea igual.
+ */
+const EVIDENCIA_DE_EJEMPLO = ["b7e4a449b3d0"];
+
 /** Verbo de edicion + mencion de archivo. Las dos condiciones, no una. */
 const RE_AFIRMA_EDICION =
   /\b(modifiqu|agregu|añad|anad|inser|edit|apliqu|reemplac|prefij|cambi)\w*/i;
-const RE_MENCIONA_ARCHIVO = /(\.\w{1,5}\b|\barchivo\b|\bfile\b|\blineas?\b|\blíneas?\b)/i;
+/**
+ * Un NOMBRE DE ARCHIVO concreto, no la palabra "archivo".
+ *
+ * La primera version aceptaba el sustantivo suelto y se comio una negacion:
+ * el brief del PM (ONEA-836) decia "no hay que editar ningun archivo" — matcheo
+ * `editar` + `archivo`, quedo marcado como tarea de edicion, y la guardia le
+ * rechazo un `done` perfectamente legitimo dos veces. La tarea termino
+ * `blocked` por culpa de la guardia, no del agente.
+ *
+ * Exigir la extension resuelve la negacion sin tener que interpretarla: quien
+ * de verdad manda editar, nombra el archivo.
+ */
+const RE_MENCIONA_ARCHIVO =
+  /[\w./-]+\.(js|jsx|ts|tsx|mjs|cjs|json|md|py|sh|css|html?|ya?ml|sql)\b/i;
 
 /**
  * Huella del arbol de trabajo: commit actual + cambios sin commitear.
@@ -1151,6 +1180,28 @@ async function toolPaperclipApi(
       await onLog(
         "stdout",
         `[tool:paperclip_api] El cuerpo no era JSON: se envolvio como {"body": ...}\n`,
+      );
+    }
+  }
+
+  // --- Evidencia copiada del ejemplo de AGENTS.md ---
+  // Se corta ANTES de publicar: un comentario con un valor de ejemplo es un
+  // reporte falso, y una vez publicado ya contamino el historial del issue.
+  if (method === "POST" && /\/comments\/?$/.test(apiPath) && bodyStr) {
+    let texto = bodyStr;
+    try { texto = String((JSON.parse(bodyStr) as Record<string, unknown>).body ?? bodyStr); } catch { /* queda el crudo */ }
+    const citado = EVIDENCIA_DE_EJEMPLO.find((v) => texto.includes(v));
+    if (citado) {
+      await onLog("stdout", `[tool:paperclip_api] RECHAZADO: cita evidencia de ejemplo (${citado})\n`);
+      return (
+        `RECHAZADO: el comentario NO se publico.\n\n` +
+        `Incluiste "${citado}", que es un valor de EJEMPLO de tu AGENTS.md. No salio de ` +
+        `ninguna corrida tuya: lo copiaste del documento.\n\n` +
+        `La evidencia se pega de la salida REAL de tus comandos. Corre los que pide la tarea ` +
+        `y pega, tal cual, lo que imprimio tu terminal:\n` +
+        `  git diff --numstat -- <archivo>\n  node --check <archivo>\n\n` +
+        `Si el comando no te devolvio lo que esperabas, eso es el resultado y hay que ` +
+        `reportarlo asi. Un numero inventado es peor que un \`blocked\` honesto.`
       );
     }
   }
