@@ -358,6 +358,13 @@ function violaWorkspace(texto: string, cwd: string): string | null {
   ].join("\n");
 }
 
+/**
+ * Fraccion del tamaño original por debajo de la cual una sobrescritura se
+ * considera truncamiento y no edicion. 0.6 deja pasar un reformateo o un
+ * recorte legitimo, y corta el caso real: 8.185 sobre 91.315 es 9%.
+ */
+const FRACCION_MINIMA = 0.6;
+
 async function toolWriteFile(
   args: Record<string, unknown>,
   cwd: string,
@@ -372,6 +379,41 @@ async function toolWriteFile(
     await onLog("stdout", `[tool:write_file] RECHAZADO (fuera del workspace): ${resolved}\n`);
     return fueraDelWorkspace;
   }
+  // ── Guardia de truncamiento ────────────────────────────────────────
+  // AGENTS.md lo dice en una tabla, en negrita, como REGLA DURA: archivo nuevo
+  // → write_file; archivo que YA EXISTE → bash con sed o python. Y aun asi:
+  //   - 26-ago-2026: un worker dejo api.js en 670 chars. Tenia 51.879.
+  //   - 09-sep-2026 (ONEA-828): leyo src/db.js (91.315 chars), gasto once
+  //     turnos en `git status`/`git log` sin editar nada, y en el turno 13 lo
+  //     sobrescribio con 8.185 chars. Perdio los 2017 renglones del medio,
+  //     reporto "seis inserciones aplicadas, sigue compilando" y marco `done`.
+  //     La guardia de integridad no lo vio porque el resto SI compilaba.
+  //
+  // Por eso el umbral es de TAMAÑO y no de sintaxis: un archivo truncado puede
+  // ser JavaScript perfectamente valido. Solo se rechaza el encogimiento
+  // brusco: reescribir un archivo a un tamaño parecido sigue permitido, y
+  // crear uno nuevo no toca esta guardia.
+  let previo: string | null = null;
+  try { previo = await fs.readFile(resolved, "utf8"); } catch { previo = null; }
+  if (previo !== null && previo.length > 0 && content.length < previo.length * FRACCION_MINIMA) {
+    const pct = Math.round((content.length / previo.length) * 100);
+    await onLog(
+      "stdout",
+      `[tool:write_file] RECHAZADO (truncaria ${resolved}: ${previo.length} → ${content.length} chars, ${pct}%)\n`,
+    );
+    return (
+      `RECHAZADO: no se escribio nada.\n\n` +
+      `${path.relative(cwd, resolved) || resolved} tiene ${previo.length} caracteres y ` +
+      `estabas por dejarlo en ${content.length} (${pct}%). Eso borra el resto del archivo.\n\n` +
+      `write_file SOBRESCRIBE todo: para modificar un archivo que ya existe hay que editarlo ` +
+      `en el lugar, con bash. Reemplazar un texto puntual:\n` +
+      `  sed -i '' "s/textoViejo/textoNuevo/" ${path.relative(cwd, resolved) || resolved}\n\n` +
+      `Insertar un bloque por anclaje (idempotente), o cualquier cambio mas grande: usa el ` +
+      `script de python de tu AGENTS.md, seccion "Editar un archivo que YA EXISTE".\n\n` +
+      `Si de verdad querias vaciar el archivo, no es esta tarea: pará y comentalo en el issue.`
+    );
+  }
+
   try {
     await fs.mkdir(path.dirname(resolved), { recursive: true });
     await fs.writeFile(resolved, content, "utf8");
@@ -452,20 +494,134 @@ function restaurarRotos(cwd: string, antesRotos: Set<string>): string | null {
   ].join("\n");
 }
 
+/**
+ * Verbos que solo LEEN. La lista es corta a proposito: ante la duda, no se
+ * cachea. Un falso positivo aca significa devolverle al modelo una salida
+ * vieja de algo que si cambio, que es mucho peor que dejarlo repetir.
+ */
+const VERBOS_LECTURA = new Set([
+  "grep", "rg", "cat", "bat", "head", "tail", "wc", "ls", "eza", "pwd", "find", "fd", "echo", "stat",
+]);
+
+/**
+ * `read_file` ya evita reinyectar un archivo sin cambios, pero el modelo esquiva
+ * esa guardia yendo por bash: en ONEA-816 releyo las MISMAS cuatro lineas once
+ * veces con `sed -n`. La huella tiene que cubrir tambien este camino.
+ *
+ * Conservador por diseño: cualquier redireccion, sustitucion, encadenamiento o
+ * bandera de escritura descarta el comando. Solo se cachea lo que es
+ * inequivocamente de lectura.
+ */
+function esSoloLectura(cmd: string): boolean {
+  if (/[>;&]|\$\(|`|\bsudo\b/.test(cmd)) return false;
+  const segmentos = cmd.split("|").map((s) => s.trim()).filter(Boolean);
+  if (segmentos.length === 0) return false;
+  return segmentos.every((seg) => {
+    const partes = seg.split(/\s+/);
+    const verbo = partes[0];
+    if (verbo === "sed") return partes.includes("-n") && !seg.includes("-i");
+    if (verbo === "git") return ["diff", "status", "log", "show"].includes(partes[1] ?? "");
+    if (verbo === "node") return partes.includes("--check");
+    return VERBOS_LECTURA.has(verbo ?? "");
+  });
+}
+
+type BashCache = Map<string, { salida: string; turno: number }>;
+
+/**
+ * Umbral de borrado a partir del cual un diff deja de parecer una edicion
+ * dirigida. Debajo de esto, revertir destruye trabajo bueno.
+ */
+const BORRADAS_SOSPECHOSAS = 50;
+
+/**
+ * AGENTS.md le da `git checkout -- <archivo>` como red de seguridad para cuando
+ * reescribio un archivo entero sin querer. El modelo la dispara con diffs SANOS:
+ * el 08-sep-2026 lo hizo con `4 4` (ONEA-816) y con `3 0` (ONEA-817), los dos
+ * exactamente lo pedido. Se borro su propio trabajo y lo rehizo — unos cinco
+ * turnos por run tirados por una regla de seguridad mal aplicada.
+ *
+ * La prosa no puede decidir esto porque el umbral depende del diff real, que
+ * solo se conoce en el momento. Aca si se puede: se mide y se rechaza.
+ * Un diff grande de verdad SI se revierte: la guardia protege el trabajo sano,
+ * no impide la recuperacion.
+ */
+function revertirDestructiva(command: string, cwd: string): string | null {
+  const m = command.match(/^\s*git\s+checkout\s+(?:--\s+)?(?!-)(\S+)\s*$/);
+  if (!m) return null;
+  const archivo = m[1].replace(/^["']|["']$/g, "");
+  if (archivo === "." || archivo === "--") return null;
+
+  const salida = ejecutar(`git diff --numstat -- ${JSON.stringify(archivo)}`, cwd);
+  if (salida === null) return null;             // no es git, o no se pudo medir
+
+  // Diff vacio: o el archivo no tiene cambios, o el argumento era una rama y no
+  // un archivo. En los dos casos el checkout es inofensivo — no se bloquea.
+  const linea = salida.trim().split("\n")[0] ?? "";
+  if (!linea) return null;
+
+  const campos = linea.split("\t");
+  const borradas = Number(campos[1]);
+  if (!Number.isFinite(borradas)) return null;  // sin datos, no se bloquea
+  if (borradas >= BORRADAS_SOSPECHOSAS) return null;  // reescritura real: dejalo revertir
+
+  return (
+    `RECHAZADO: no se ejecuto el checkout.\n\n` +
+    `Tu diff de ${archivo} es "${campos[0]} insertadas, ${campos[1]} borradas". ` +
+    `Eso es una edicion dirigida, no una reescritura accidental: revertirla te borra ` +
+    `trabajo bueno y te obliga a rehacerlo desde cero.\n\n` +
+    `El checkout es para cuando reescribiste el archivo sin querer, que se ve como ` +
+    `cientos de lineas borradas (el umbral es ${BORRADAS_SOSPECHOSAS}).\n\n` +
+    `Si querias comprobar que el cambio quedo bien, pedí un veredicto:\n` +
+    `  git diff -- ${archivo}\n` +
+    `  node --check ${archivo}`
+  );
+}
+
 async function toolBash(
   args: Record<string, unknown>,
   cwd: string,
   env: Record<string, string>,
   onLog: AdapterExecutionContext["onLog"],
+  cache?: BashCache,
+  turnoActual?: number,
 ): Promise<string> {
   // Accept both "command" and "cmd" — smaller models sometimes use the short form
   const command = asString(args.command, "") || asString(args.cmd, "");
   if (!command) return "Error: command is required";
   await onLog("stdout", `[tool:bash] $ ${command}\n`);
+
+  const soloLectura = esSoloLectura(command);
+  if (cache) {
+    if (soloLectura) {
+      const previo = cache.get(command);
+      if (previo) {
+        await onLog(
+          "stdout",
+          `[tool:bash] IDENTICO al turno ${previo.turno} y nada se modifico desde entonces — no se re-ejecuta\n`,
+        );
+        return (
+          `Ya corriste este comando EXACTO en el turno ${previo.turno} de esta corrida, y desde ` +
+          `entonces no modificaste nada. La salida fue:\n\n${previo.salida}\n\n` +
+          `Repetirlo no puede darte un resultado distinto. Si estabas verificando algo, ya lo ` +
+          `verificaste: decidí y seguí. Si necesitás otro dato, pedí OTRA cosa.`
+        );
+      }
+    } else {
+      // Algo pudo cambiar: toda lectura previa queda sospechosa.
+      cache.clear();
+    }
+  }
   const fueraDelWorkspace = violaWorkspace(command, cwd);
   if (fueraDelWorkspace) {
     await onLog("stdout", "[tool:bash] RECHAZADO (apunta al checkout principal)\n");
     return fueraDelWorkspace;
+  }
+
+  const revertida = revertirDestructiva(command, cwd);
+  if (revertida) {
+    await onLog("stdout", `[tool:bash] RECHAZADO (revertiria un cambio sano)\n`);
+    return revertida;
   }
   // Foto de qué estaba roto ANTES, para no culpar a este comando de daño ajeno.
   const rotosAntes = new Set(
@@ -485,10 +641,16 @@ async function toolBash(
     if (output) await onLog("stdout", `${output}\n`);
     const aviso = restaurarRotos(cwd, rotosAntes);
     if (aviso) {
+      // Hubo restauracion: el arbol cambio, la cache ya no vale.
+      cache?.clear();
       await onLog("stdout", "[tool:bash] INTEGRIDAD: archivo sin compilar, restaurado desde git\n");
       return `${output || "(no output)"}\n\n${aviso}`;
     }
-    return output || "(no output)";
+    const salida = output || "(no output)";
+    // Solo se cachea lo que salio BIEN: un fallo puede ser transitorio y el
+    // reintento es legitimo.
+    if (cache && soloLectura) cache.set(command, { salida, turno: turnoActual ?? 0 });
+    return salida;
   } catch (err: unknown) {
     const execErr = err as { stdout?: string; stderr?: string; message?: string };
     const output = [execErr.stdout, execErr.stderr].filter(Boolean).join("\n").trim();
@@ -648,6 +810,30 @@ function repararJsonCrudo(cuerpo: string): string | null {
  * legitimo y tiene que pasar.
  */
 const comentariosPublicados = new Map<string, Set<string>>();
+
+/**
+ * Comentarios en los que el agente AFIRMO haber modificado archivos, por issue.
+ * Guarda un extracto para poder devolverselo cuando la afirmacion no cuadre.
+ */
+const afirmoEdicion = new Map<string, string>();
+
+/** Verbo de edicion + mencion de archivo. Las dos condiciones, no una. */
+const RE_AFIRMA_EDICION =
+  /\b(modifiqu|agregu|añad|anad|inser|edit|apliqu|reemplac|prefij|cambi)\w*/i;
+const RE_MENCIONA_ARCHIVO = /(\.\w{1,5}\b|\barchivo\b|\bfile\b|\blineas?\b|\blíneas?\b)/i;
+
+/**
+ * Huella del arbol de trabajo: commit actual + cambios sin commitear.
+ * Se toma al arrancar el run y se vuelve a medir al cerrar. Compararla contra
+ * `git status` a secas no alcanza: si el agente commitea, el status queda
+ * limpio y pareceria que no hizo nada.
+ */
+function huellaWorkspace(cwd: string): string | null {
+  const head = ejecutar("git rev-parse HEAD", cwd);
+  if (head === null) return null;               // no es un repo git
+  const estado = ejecutar("git status --porcelain", cwd) ?? "";
+  return `${head.trim()} ${estado.trim()}`;
+}
 
 /**
  * Huella del cuerpo COMPLETO, con las claves ordenadas.
@@ -947,6 +1133,74 @@ async function toolPaperclipApi(
     }
   }
 
+  // --- Comentario mandado como markdown pelado, sin envolver en JSON ---
+  // `repararJsonCrudo` arregla un JSON roto; esto es otra cosa: el cuerpo NO es
+  // JSON en absoluto, es el texto del comentario tal cual. El servidor devuelve
+  // 500 y el comentario SE PIERDE.
+  //
+  // EVIDENCIA (run 047a2247, ONEA-827): en el turno 18 el worker mando 865 bytes
+  // que empezaban con "## ✅ Subtarea completada"; 500. En el turno 19 marco la
+  // tarea `done` igual. Quedo cerrada SIN la evidencia que ella misma pedia:
+  // exactamente el "done falso" contra el que advierte AGENTS.md, pero causado
+  // por un hueco de la herramienta, no por el modelo.
+  if (bodyStr && method === "POST" && /\/comments\/?$/.test(apiPath)) {
+    let esJson = true;
+    try { JSON.parse(bodyStr); } catch { esJson = false; }
+    if (!esJson) {
+      bodyStr = JSON.stringify({ body: bodyStr });
+      await onLog(
+        "stdout",
+        `[tool:paperclip_api] El cuerpo no era JSON: se envolvio como {"body": ...}\n`,
+      );
+    }
+  }
+
+  // --- `done` sin un solo cambio en el arbol ---
+  // Cierra el circulo de los dos peores fallos: el que destruyo el archivo
+  // (ONEA-828) y el que no toco nada (ONEA-829) terminaron IGUAL, en un `done`
+  // sin respaldo.
+  //
+  // En ONEA-829 el agente corrio `git diff --stat`, vio la salida vacia, y
+  // escribio: "No se detectaron lineas modificadas, lo que indica que ya se
+  // aplico este cambio". Miro la prueba de que no habia hecho nada y la
+  // interpreto al reves. Por eso la comparacion la hace la herramienta.
+  //
+  // Se exige que ANTES haya afirmado editar archivos: hay tareas legitimas que
+  // no tocan el repo (coordinar, consultar, responderle a un cliente) y esas
+  // tienen que poder cerrarse igual.
+  if (
+    method === "PATCH" &&
+    /\/api\/issues\/[^/]+\/?$/.test(apiPath) &&
+    /"status"\s*:\s*"(?:done|in_review)"/.test(bodyStr ?? "")
+  ) {
+    const cwdRun = env.PAPERCLIP_WORKSPACE_CWD;
+    const huellaInicial = env.PAPERCLIP_WORKSPACE_HUELLA;
+    const idDelPatch = (apiPath.match(/\/api\/issues\/([^/]+)/) ?? [])[1] ?? "";
+    const afirmacion = idDelPatch ? afirmoEdicion.get(idDelPatch) : undefined;
+    const tareaEdita = env.PAPERCLIP_TAREA_EDITA === "1";
+    if (cwdRun && huellaInicial && (afirmacion || tareaEdita)) {
+      const huellaAhora = huellaWorkspace(cwdRun);
+      if (huellaAhora !== null && huellaAhora === huellaInicial) {
+        await onLog("stdout", `[tool:paperclip_api] RECHAZADO: done sin ningun cambio en el arbol\n`);
+        return (
+          `RECHAZADO: la tarea NO se marco.\n\n` +
+          (afirmacion
+            ? `Dijiste que habias editado archivos:\n  "${afirmacion}"\n\n`
+            : `Esta tarea pide modificar archivos.\n\n`) +
+          `Pero el arbol de trabajo esta EXACTAMENTE igual que cuando empezo esta corrida: ` +
+          `mismo commit y ni un archivo modificado. Comprobalo vos:\n` +
+          `  git status --short\n  git diff --numstat\n\n` +
+          `Un diff vacio NO significa "ya estaba hecho": significa que el cambio no se aplico. ` +
+          `Si creias que ya estaba, verificalo buscando el texto que tenias que dejar; ` +
+          `si no aparece, todavia falta hacerlo.\n\n` +
+          `Volve a editar el archivo con bash (sed o el script de anclaje de tu AGENTS.md), ` +
+          `confirma con \`git diff --numstat\` que el numero da lo que pide la tarea, y recien ` +
+          `ahi cerra. Si no podes hacerlo, marca \`blocked\` explicando que te falta.`
+        );
+      }
+    }
+  }
+
   // --- Verificacion de entregables inventados ---
   // Se aplica solo cuando el agente AFIRMA un resultado: al comentar o al pasar
   // la tarea a done/in_review. Ver verificarEntregables().
@@ -1062,6 +1316,17 @@ async function toolPaperclipApi(
       let vistos = comentariosPublicados.get(idIssue);
       if (!vistos) { vistos = new Set(); comentariosPublicados.set(idIssue, vistos); }
       vistos.add(huella);
+    }
+
+    // Si el comentario que acaba de publicar AFIRMA haber editado archivos, se
+    // anota: al cerrar la tarea se contrasta contra el arbol de trabajo real.
+    if (res.ok && idIssue && method === "POST" && /\/comments\/?$/.test(apiPath) && bodyStr) {
+      let texto = "";
+      try { texto = String((JSON.parse(bodyStr) as Record<string, unknown>).body ?? ""); } catch { texto = bodyStr; }
+      if (RE_AFIRMA_EDICION.test(texto) && RE_MENCIONA_ARCHIVO.test(texto)) {
+        const extracto = texto.replace(/\s+/g, " ").trim().slice(0, 160);
+        afirmoEdicion.set(idIssue, extracto);
+      }
     }
     if (res.status >= 400 && bodyStr) {
       const preview = bodyStr.length > 300 ? bodyStr.slice(0, 300) + "…" : bodyStr;
@@ -1564,6 +1829,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // Marca de inicio: la usa la verificacion de entregables para distinguir un
   // archivo producido en esta corrida de uno viejo que el modelo cito de memoria.
   env.PAPERCLIP_RUN_STARTED_AT = String(Date.now());
+  // Foto del arbol al arrancar: al cerrar la tarea se compara contra esta para
+  // detectar un `done` que no dejo ni un cambio. Si no es un repo git, no se
+  // setea y la guardia queda inactiva.
+  {
+    const huellaInicio = huellaWorkspace(cwd);
+    if (huellaInicio !== null) {
+      env.PAPERCLIP_WORKSPACE_CWD = cwd;
+      env.PAPERCLIP_WORKSPACE_HUELLA = huellaInicio;
+    }
+  }
   await onLog("stdout", `[paperclip] DEBUG context keys: ${JSON.stringify(Object.keys(context))}\n`);
   await onLog("stdout", `[paperclip] DEBUG context.taskId=${JSON.stringify(context.taskId)}\n`);
   await onLog("stdout", `[paperclip] DEBUG context.issueId=${JSON.stringify(context.issueId)}\n`);
@@ -1853,6 +2128,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const issueTitle = String(issueData.title ?? "");
         isWhatsAppTask = issueTitle.startsWith("[WhatsApp]");
         const issueDesc = String(issueData.description ?? "");
+        // ¿La TAREA pide tocar archivos? Es mejor discriminador que lo que el
+        // agente diga de si mismo: en ONEA-830 fue derecho a `done` en el turno
+        // 4 sin comentar nada, y la guardia que dependia de su afirmacion no
+        // llego a mirar. La tarea, en cambio, se conoce antes de empezar.
+        if (RE_AFIRMA_EDICION.test(issueDesc) && RE_MENCIONA_ARCHIVO.test(issueDesc)) {
+          env.PAPERCLIP_TAREA_EDITA = "1";
+        }
         const issueStatus = String(issueData.status ?? "");
         const issuePriority = String(issueData.priority ?? "");
         const issueGoalId = typeof issueData.goalId === "string" ? issueData.goalId : "";
@@ -2195,6 +2477,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // Mensajes-al-cliente (⟦wa⟧) ya posteados en este run. Invariante: como máximo UNO.
   let waRepliesThisRun = 0;
 
+  // Umbrales de presupuesto ya avisados en esta corrida (uno por umbral).
+  const avisosTurnoDados = new Set<string>();
+  // Salidas de comandos bash de SOLO LECTURA ya ejecutados en esta corrida.
+  const bashCache: BashCache = new Map();
+
   const controller = new AbortController();
   const globalTimer = setTimeout(() => controller.abort(), timeoutSec * 1000);
 
@@ -2417,6 +2704,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             break;
           case "write_file":
             toolResult = await toolWriteFile(toolArgs, cwd, onLog);
+            // Escribio: cualquier lectura cacheada puede haber quedado vieja.
+            bashCache.clear();
             break;
           case "bash":
             if (disableBash) {
@@ -2427,7 +2716,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
                 `Delegate technical work via paperclip_api: POST /api/companies/${agent.companyId}/issues\n` +
                 `Assign the task to the appropriate agent using their UUID from the VALID AGENTS list.`;
             } else {
-              toolResult = await toolBash(toolArgs, cwd, env, onLog);
+              toolResult = await toolBash(toolArgs, cwd, env, onLog, bashCache, turnCount);
             }
             break;
           case "paperclip_api": {
@@ -2627,6 +2916,35 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
 
         messages.push({ role: "tool", content: toolResult, tool_call_id: toolCallId });
+      }
+
+      // ── Presupuesto de turnos: decirselo, no pedirle que lo cuente ──────
+      // AGENTS.md le pide "tenes ~50 llamadas, contalas", pero el numero de
+      // turno solo existe aca: el modelo nunca lo ve. Contar sus propias
+      // llamadas hacia atras en un historial largo es justo lo que peor hace.
+      // ONEA-816 murio en maxToolTurns con ~2 turnos productivos: no fue
+      // desobediencia, fue ceguera. El aviso va una sola vez por umbral para
+      // no volverse ruido de fondo que deje de leer.
+      if (enableToolLoop) {
+        const quedan = maxToolTurns - turnCount;
+        const umbral = avisosTurnoDados.has("cierre") ? null
+          : quedan <= Math.max(2, Math.floor(maxToolTurns * 0.1)) ? "cierre"
+          : avisosTurnoDados.has("mitad") ? null
+          : quedan <= Math.floor(maxToolTurns / 2) ? "mitad"
+          : null;
+        if (umbral) {
+          avisosTurnoDados.add(umbral);
+          const texto = umbral === "cierre"
+            ? `[presupuesto] Turno ${turnCount} de ${maxToolTurns}: te quedan ${quedan}. ` +
+              `CERRA AHORA con lo que tengas. Comenta el avance y marca la tarea ` +
+              `(done si esta lista, in_review si hay revision, blocked si te falto algo). ` +
+              `Si el run se corta sin cerrar, se pierde todo el trabajo de esta corrida.`
+            : `[presupuesto] Turno ${turnCount} de ${maxToolTurns}: te quedan ${quedan}. ` +
+              `Si el trabajo ya esta hecho, cerra ahora en vez de seguir verificando. ` +
+              `Si te falta, priorizá lo que falta y dejá de explorar.`;
+          messages.push({ role: "user", content: texto });
+          await onLog("stdout", `[paperclip] ${texto}\n`);
+        }
       }
 
       // Continue the loop — model will see tool results and decide what to do next
